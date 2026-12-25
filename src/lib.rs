@@ -10,6 +10,7 @@ mod spacing;
 mod whitespace;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use config::{FileSettings, Severity};
 use declarations::parse as parse_declarations;
@@ -78,14 +79,54 @@ fn collect(path: &Path, diagnostics: &mut Vec<(Diagnostic, Severity)>) {
         let mut files = Vec::new();
         walk_cs(path, &mut files);
         files.sort();
-        for file in files {
-            analyze_file(&file, diagnostics);
-        }
+        diagnostics.extend(analyze_files(&files).into_iter().flatten());
         return;
     }
     if path.extension().and_then(|ext| ext.to_str()) == Some("cs") {
-        analyze_file(path, diagnostics);
+        diagnostics.extend(analyze_file(path));
     }
+}
+
+/// The parser recurses once per nesting level. Spawned threads default to a 2 MB
+/// stack, so deeply nested files that fit on the usual 8 MB main stack would abort.
+const WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
+
+/// Analyzes files on a pool of workers; results come back in `files` order.
+fn analyze_files(files: &[PathBuf]) -> Vec<Vec<(Diagnostic, Severity)>> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .min(files.len());
+    if workers <= 1 {
+        return files.iter().map(|file| analyze_file(file)).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let mut results = vec![Vec::new(); files.len()];
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(WORKER_STACK_BYTES)
+                    .spawn_scoped(scope, || {
+                        let mut done = Vec::new();
+                        loop {
+                            let index = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(file) = files.get(index) else {
+                                break;
+                            };
+                            done.push((index, analyze_file(file)));
+                        }
+                        done
+                    })
+                    .expect("spawn analysis worker")
+            })
+            .collect();
+        for handle in handles {
+            for (index, found) in handle.join().unwrap() {
+                results[index] = found;
+            }
+        }
+    });
+    results
 }
 
 fn walk_cs(dir: &Path, files: &mut Vec<PathBuf>) {
@@ -109,12 +150,12 @@ fn walk_cs(dir: &Path, files: &mut Vec<PathBuf>) {
     }
 }
 
-fn analyze_file(path: &Path, diagnostics: &mut Vec<(Diagnostic, Severity)>) {
+fn analyze_file(path: &Path) -> Vec<(Diagnostic, Severity)> {
     let Ok(source) = Source::read(path) else {
-        return;
+        return Vec::new();
     };
     if is_generated(path, &source.text) {
-        return;
+        return Vec::new();
     }
     let tokens = lex(&source.text);
     let settings = FileSettings::for_source(path);
@@ -127,30 +168,29 @@ fn analyze_file(path: &Path, diagnostics: &mut Vec<(Diagnostic, Severity)>) {
     let ordering = ordering_diagnostics(&source, &tokens, &path_text, &settings.ordering, &parsed);
     let readability = readability_diagnostics(&source, &tokens, &path_text);
     let shape = shape_diagnostics(&source, &tokens, &path_text, &parsed, source.utf8_bom);
-    diagnostics.extend(
-        spacing
-            .map(|diagnostic| (diagnostic, SPACING_CATEGORY))
-            .chain(
-                layout
-                    .into_iter()
-                    .map(|diagnostic| (diagnostic, LAYOUT_CATEGORY)),
-            )
-            .chain(
-                ordering
-                    .into_iter()
-                    .map(|diagnostic| (diagnostic, ORDERING_CATEGORY)),
-            )
-            .chain(
-                readability
-                    .into_iter()
-                    .map(|diagnostic| (diagnostic, READABILITY_CATEGORY)),
-            )
-            .chain(shape)
-            .filter_map(|(diagnostic, category)| {
-                let severity = settings.severity(diagnostic.code, category)?;
-                Some((diagnostic, severity))
-            }),
-    );
+    spacing
+        .map(|diagnostic| (diagnostic, SPACING_CATEGORY))
+        .chain(
+            layout
+                .into_iter()
+                .map(|diagnostic| (diagnostic, LAYOUT_CATEGORY)),
+        )
+        .chain(
+            ordering
+                .into_iter()
+                .map(|diagnostic| (diagnostic, ORDERING_CATEGORY)),
+        )
+        .chain(
+            readability
+                .into_iter()
+                .map(|diagnostic| (diagnostic, READABILITY_CATEGORY)),
+        )
+        .chain(shape)
+        .filter_map(|(diagnostic, category)| {
+            let severity = settings.severity(diagnostic.code, category)?;
+            Some((diagnostic, severity))
+        })
+        .collect()
 }
 
 fn is_generated(path: &Path, text: &str) -> bool {
@@ -272,6 +312,55 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let text = report(&dir);
         assert_eq!(text, "stylecop-section: absent\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn report_is_stable_across_parallel_runs_and_follows_path_order() {
+        let dir = std::env::temp_dir().join(format!("stylecop-rs-parallel-{}", std::process::id()));
+        let names = [
+            "a/One.cs",
+            "a/b/Two.cs",
+            "c/Three.cs",
+            "Four.cs",
+            "d/e/f/Five.cs",
+        ];
+        for name in names {
+            let file = dir.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "class C\n{\n\tint x; \n}\n").unwrap();
+        }
+        let first = report(&dir);
+        for _ in 0..5 {
+            assert_eq!(report(&dir), first);
+        }
+        let mut sorted: Vec<_> = names.iter().map(|name| dir.join(name)).collect();
+        sorted.sort();
+        let mut at = 0;
+        for file in sorted {
+            let needle = format!("{}(", file.display());
+            let found = first[at..].find(&needle);
+            assert!(
+                found.is_some(),
+                "{} missing or out of order:\n{first}",
+                file.display()
+            );
+            at += found.unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn deeply_nested_files_fit_on_worker_stacks() {
+        let dir = std::env::temp_dir().join(format!("stylecop-rs-nested-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let depth = 4000;
+        let nested = "class C { ".repeat(depth) + &"} ".repeat(depth);
+        // Two files, so the directory run uses workers.
+        std::fs::write(dir.join("A.cs"), nested).unwrap();
+        std::fs::write(dir.join("B.cs"), "class D { }\n").unwrap();
+        let text = report(&dir);
+        assert!(text.contains("B.cs("), "{}", &text[..text.len().min(200)]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
