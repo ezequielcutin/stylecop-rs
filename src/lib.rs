@@ -87,6 +87,10 @@ fn collect(path: &Path, diagnostics: &mut Vec<(Diagnostic, Severity)>) {
     }
 }
 
+/// The parser recurses once per nesting level. Spawned threads default to a 2 MB
+/// stack, so deeply nested files that fit on the usual 8 MB main stack would abort.
+const WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
+
 /// Analyzes files on a pool of workers; results come back in `files` order.
 fn analyze_files(files: &[PathBuf]) -> Vec<Vec<(Diagnostic, Severity)>> {
     let workers = std::thread::available_parallelism()
@@ -100,17 +104,20 @@ fn analyze_files(files: &[PathBuf]) -> Vec<Vec<(Diagnostic, Severity)>> {
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
-                scope.spawn(|| {
-                    let mut done = Vec::new();
-                    loop {
-                        let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(file) = files.get(index) else {
-                            break;
-                        };
-                        done.push((index, analyze_file(file)));
-                    }
-                    done
-                })
+                std::thread::Builder::new()
+                    .stack_size(WORKER_STACK_BYTES)
+                    .spawn_scoped(scope, || {
+                        let mut done = Vec::new();
+                        loop {
+                            let index = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(file) = files.get(index) else {
+                                break;
+                            };
+                            done.push((index, analyze_file(file)));
+                        }
+                        done
+                    })
+                    .expect("spawn analysis worker")
             })
             .collect();
         for handle in handles {
@@ -340,6 +347,20 @@ mod tests {
             );
             at += found.unwrap();
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn deeply_nested_files_fit_on_worker_stacks() {
+        let dir = std::env::temp_dir().join(format!("stylecop-rs-nested-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let depth = 4000;
+        let nested = "class C { ".repeat(depth) + &"} ".repeat(depth);
+        // Two files, so the directory run uses workers.
+        std::fs::write(dir.join("A.cs"), nested).unwrap();
+        std::fs::write(dir.join("B.cs"), "class D { }\n").unwrap();
+        let text = report(&dir);
+        assert!(text.contains("B.cs("), "{}", &text[..text.len().min(200)]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
